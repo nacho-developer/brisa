@@ -111,3 +111,7 @@ cargo test
 cargo build --release --features selftest --target-dir target/selftest
 for t in ui session usage suggest menu find notify colors; do python3 tests/$t.py; done
 ```
+
+## Licencia
+
+[MIT](LICENSE)
