@@ -1,0 +1,38 @@
+[package]
+name = "brisa"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Terminal ligera para macOS: Rust + Metal"
+
+[dependencies]
+alacritty_terminal = "0.26"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSApplication", "NSResponder", "NSWindow", "NSButton", "NSControl", "NSColor", "NSGraphics", "NSPasteboard", "NSFont", "NSFontDescriptor", "NSImage", "NSGraphicsContext", "objc2-core-graphics", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-metal = "0.3"
+objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer", "objc2-metal"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-text = "0.3"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger"] }
+block2 = "0.6"
+libc = "0.2"
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# Control por stdin y capturas, solo para pruebas (ver tests/ui.py).
+selftest = []
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2
