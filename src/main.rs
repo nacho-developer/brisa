@@ -49,7 +49,8 @@ use session::{TabState, Tree, WindowState};
 
 /// Medidas en puntos: barra superior, barra lateral, su buscador y cada tarjeta.
 const BAR: f32 = 38.0;
-const SIDE: f32 = 246.0;
+/// Límites al arrastrar el borde de la barra lateral.
+const SIDE: std::ops::RangeInclusive<f32> = 180.0..=480.0;
 const FIND: f32 = 36.0;
 const CARD: f32 = 58.0;
 
@@ -73,6 +74,16 @@ pub enum UserEvent {
 struct Tab {
     root: Node,
     focus: u64,
+    /// Nombre puesto a mano.
+    name: Option<String>,
+    /// Lo que se está escribiendo al cambiarle el nombre.
+    edit: Option<String>,
+}
+
+impl Tab {
+    fn new(root: Node, focus: u64) -> Self {
+        Self { root, focus, name: None, edit: None }
+    }
 }
 
 enum Drag {
@@ -81,6 +92,11 @@ enum Drag {
     /// Botón enviado a la aplicación de la terminal.
     Report(u64, u8, (usize, usize)),
     Divider(Divider),
+    /// Borde de la barra lateral, con la distancia del ratón a él.
+    Side(f32),
+    /// La pestaña activa: dónde se agarró dentro de ella y dónde se pulsó.
+    /// `moving` una vez que el ratón se aleja lo bastante.
+    Tab { grab: f32, from: (f32, f32), moving: bool },
 }
 
 /// Qué se cierra si se acepta el aviso.
@@ -117,6 +133,8 @@ struct Win {
     occluded: bool,
     fullscreen: bool,
     sidebar: bool,
+    /// Ancho elegido para la barra lateral, en puntos.
+    side_width: f32,
     side_scroll: f32,
     /// Filtro de pestañas; `Some` mientras el buscador tiene el foco.
     search: Option<String>,
@@ -226,6 +244,7 @@ impl Win {
             occluded: false,
             fullscreen: false,
             sidebar: state.map(|s| s.sidebar).or(near.map(|n| n.sidebar)).unwrap_or(sh.cfg.sidebar),
+            side_width: state.and_then(|s| s.side_width).or(near.map(|n| n.side_width)).unwrap_or(sh.cfg.sidebar_width).clamp(*SIDE.start(), *SIDE.end()),
             side_scroll: 0.0,
             search: None,
             dialog: None,
@@ -250,7 +269,7 @@ impl Win {
             let root = self.restore_tree(sh, &t.root)?;
             let leaves = root.leaves();
             let focus = leaves[t.focus.min(leaves.len() - 1)];
-            self.tabs.push(Tab { root, focus });
+            self.tabs.push(Tab { name: t.name.clone(), ..Tab::new(root, focus) });
             // Cada pestaña recibe ya su tamaño, antes de que arranque la shell.
             self.active = self.tabs.len() - 1;
             self.relayout(sh);
@@ -275,6 +294,7 @@ impl Win {
         let tabs = self.tabs.iter().map(|t| TabState {
             root: snapshot(&t.root, &tree),
             focus: t.root.leaves().iter().position(|&l| l == t.focus).unwrap_or(0),
+            name: t.name.clone(),
         });
         let frame = self.window.outer_position().ok().filter(|_| !self.fullscreen).map(|p| {
             let (p, s) = (p.to_logical::<f64>(self.scale as f64), self.size.to_logical::<f64>(self.scale as f64));
@@ -284,6 +304,7 @@ impl Win {
             frame,
             font: self.font_pt,
             sidebar: self.sidebar,
+            side_width: Some(self.side_width),
             active: self.active,
             focused: self.focused,
             tabs: tabs.collect(),
@@ -402,7 +423,26 @@ impl Win {
 
     /// Ancho de la barra lateral en píxeles.
     fn side(&self) -> f32 {
-        if self.sidebar { (SIDE * self.scale).round() } else { 0.0 }
+        if self.sidebar { (self.side_width.min(self.side_max()) * self.scale).round() } else { 0.0 }
+    }
+
+    /// Ancho máximo en puntos: siempre queda sitio para la terminal.
+    fn side_max(&self) -> f32 {
+        (self.size.width as f32 / self.scale * 0.6).clamp(*SIDE.start(), *SIDE.end())
+    }
+
+    fn set_side(&mut self, sh: &mut Shared, width: f32) {
+        let width = width.clamp(*SIDE.start(), self.side_max()).round();
+        if width != self.side_width {
+            self.side_width = width;
+            self.relayout(sh);
+        }
+    }
+
+    /// El ratón está sobre el borde que cambia el ancho de la barra lateral.
+    fn on_side_edge(&self, p: (f32, f32)) -> bool {
+        self.sidebar && p.1 >= BAR * self.scale && (p.0 - self.side()).abs() <= 4.0 * self.scale
+            && !(self.usage_open && self.usage_panel().contains(p))
     }
 
     fn body(&self) -> Rect {
@@ -432,7 +472,7 @@ impl Win {
     fn new_tab(&mut self, sh: &mut Shared, cwd: Option<PathBuf>) -> Result<(), String> {
         let id = self.spawn(sh, cwd)?;
         let at = if self.tabs.is_empty() { 0 } else { self.active + 1 };
-        self.tabs.insert(at, Tab { root: Node::Leaf(id), focus: id });
+        self.tabs.insert(at, Tab::new(Node::Leaf(id), id));
         self.active = at;
         self.relayout(sh);
         Ok(())
@@ -464,7 +504,7 @@ impl Win {
         if let Some(root) = tab.root.remove(id) {
             let leaves = root.leaves();
             let focus = if tab.focus == id { leaves[before.saturating_sub(1).min(leaves.len() - 1)] } else { tab.focus };
-            self.tabs.insert(i, Tab { root, focus });
+            self.tabs.insert(i, Tab { root, focus, ..tab });
         } else if i < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -498,6 +538,15 @@ impl Win {
     fn relayout(&mut self, sh: &mut Shared) {
         sh.touch();
         self.menu = None;
+        if matches!(self.drag, Drag::Tab { .. }) {
+            self.drag = Drag::None;
+        }
+        // Al irse a otra pestaña, el nombre a medio escribir se queda puesto.
+        for i in 0..self.tabs.len() {
+            if i != self.active {
+                self.end_rename(i, true);
+            }
+        }
         let (body, m, scale) = (self.body(), sh.fonts.metrics(self.px()), self.scale);
         let mut rects = Vec::new();
         self.dividers.clear();
@@ -513,7 +562,119 @@ impl Win {
     }
 
     fn sync_title(&self) {
-        self.window.set_title(&self.pane().title);
+        self.window.set_title(self.tab_title(self.active));
+    }
+
+    /// Lo que se lee en una pestaña: su nombre o, si no tiene, el del panel.
+    fn tab_title(&self, i: usize) -> &str {
+        let t = &self.tabs[i];
+        t.name.as_deref().unwrap_or(&self.panes[&t.focus].title)
+    }
+
+    fn renaming(&self) -> bool {
+        self.tabs[self.active].edit.is_some()
+    }
+
+    fn start_rename(&mut self) {
+        self.search = None;
+        self.preedit.clear();
+        if let Some(f) = &mut *self.pane().find.borrow_mut() {
+            f.typing = false;
+        }
+        let t = &mut self.tabs[self.active];
+        t.edit = Some(t.name.clone().unwrap_or_default());
+    }
+
+    /// Un nombre vacío devuelve el automático.
+    fn end_rename(&mut self, i: usize, keep: bool) {
+        let t = &mut self.tabs[i];
+        if let Some(name) = t.edit.take().filter(|_| keep) {
+            t.name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+        }
+    }
+
+    fn rename_key(&mut self, sh: &mut Shared, key: &Key, text: Option<&str>) {
+        match key {
+            Key::Named(k @ (NamedKey::Enter | NamedKey::Escape)) => {
+                self.end_rename(self.active, *k == NamedKey::Enter);
+                self.sync_title();
+                sh.touch();
+            },
+            _ => {
+                let Some(e) = &mut self.tabs[self.active].edit else { return };
+                match key {
+                    Key::Named(NamedKey::Backspace) => drop(e.pop()),
+                    _ => {
+                        let room = 80usize.saturating_sub(e.chars().count());
+                        e.extend(text.unwrap_or("").chars().filter(|c| !c.is_control()).take(room));
+                    },
+                }
+            },
+        }
+        self.window.request_redraw();
+    }
+
+    /// Texto del nombre que se edita, su color y si lleva cursor.
+    fn tab_text(&self, i: usize) -> (String, theme::Rgba, bool) {
+        match &self.tabs[i].edit {
+            Some(e) if e.is_empty() && self.preedit.is_empty() => (self.panes[&self.tabs[i].focus].title.clone(), theme::FAINT, true),
+            Some(e) => (format!("{e}{}", self.preedit), theme::FG, true),
+            None => (self.tab_title(i).to_owned(), if i == self.active { theme::FG } else { theme::MUTED }, false),
+        }
+    }
+
+    /// Selecciona la pestaña pulsada y la deja lista para arrastrarla o renombrarla.
+    fn press_tab(&mut self, sh: &mut Shared, i: usize, button: MouseButton) {
+        let again = self.click.2 == 2 && i == self.active;
+        let filtered = self.search.as_ref().is_some_and(|q| !q.is_empty());
+        self.select_tab(sh, i);
+        if button != MouseButton::Left {
+        } else if again {
+            self.start_rename();
+        } else if !filtered {
+            let at = if self.sidebar { self.mouse.1 - self.cards()[i].1.y } else { self.mouse.0 - self.tab_rects().0[i].x };
+            self.drag = Drag::Tab { grab: at, from: self.mouse, moving: false };
+        }
+    }
+
+    /// Posición, en el eje de la lista, de la pestaña que se está arrastrando.
+    fn lifted(&self) -> Option<f32> {
+        match self.drag {
+            Drag::Tab { grab, moving: true, .. } => Some(if self.sidebar { self.mouse.1 } else { self.mouse.0 } - grab),
+            _ => None,
+        }
+    }
+
+    fn drag_tab(&mut self, sh: &mut Shared) {
+        let s = self.scale;
+        if let Drag::Tab { from, moving, .. } = &mut self.drag {
+            *moving |= (from.0 - self.mouse.0).abs().max((from.1 - self.mouse.1).abs()) > 5.0 * s;
+        }
+        let Some(at) = self.lifted() else { return };
+        let (first, step) = if self.sidebar {
+            // Junto a los extremos, la lista se desplaza.
+            let (top, card) = (self.find_rect().y + self.find_rect().h, CARD * s);
+            let bottom = self.usage_rect().map_or(self.size.height as f32, |r| r.y);
+            if at < top {
+                self.side_scroll -= 12.0 * s;
+            } else if at + card > bottom {
+                self.side_scroll += 12.0 * s;
+            }
+            self.clamp_side(false);
+            (top + 5.0 * s - self.side_scroll, card)
+        } else {
+            let (rects, plus) = self.tab_rects_still();
+            (rects[0].x, (plus.x - rects[0].x) / rects.len() as f32)
+        };
+        let to = ((at - first) / step).round().clamp(0.0, self.tabs.len() as f32 - 1.0) as usize;
+        if to != self.active {
+            let tab = self.tabs.remove(self.active);
+            self.tabs.insert(to, tab);
+            self.active = to;
+            sh.touch();
+        }
+        self.window.set_cursor(CursorIcon::Grabbing);
+        self.window.request_redraw();
     }
 
     fn move_focus(&mut self, dx: f32, dy: f32) {
@@ -536,6 +697,16 @@ impl Win {
 
     /// Rectángulos de las pestañas y del botón «+».
     fn tab_rects(&self) -> (Vec<Rect>, Rect) {
+        let (mut rects, plus) = self.tab_rects_still();
+        if let Some(x) = self.lifted() {
+            let (a, b) = (rects[0].x, rects[rects.len() - 1].x);
+            rects[self.active].x = x.clamp(a, b).round();
+        }
+        (rects, plus)
+    }
+
+    /// Sin contar la que se arrastra, que va con el ratón.
+    fn tab_rects_still(&self) -> (Vec<Rect>, Rect) {
         let s = self.scale;
         let left = if self.fullscreen { 46.0 } else { 118.0 } * s;
         let (y, h, gap) = (5.0 * s, (BAR - 10.0) * s, 4.0 * s);
@@ -560,7 +731,6 @@ impl Win {
         Rect::new(f.x + f.w - d - 7.0 * self.scale, f.y + (f.h - d) / 2.0, d, d)
     }
 
-    /// Tarjetas visibles: (pestaña, rectángulo).
     /// Color del aviso más urgente de una pestaña.
     fn alert_color(&self, t: &Tab) -> Option<theme::Rgba> {
         let alerts: Vec<_> = t.root.leaves().iter().filter_map(|id| self.panes[id].alert).collect();
@@ -574,6 +744,7 @@ impl Win {
         }
     }
 
+    /// Tarjetas visibles: (pestaña, rectángulo). La que se arrastra, al final.
     fn cards(&self) -> Vec<(usize, Rect)> {
         if !self.sidebar {
             return Vec::new();
@@ -583,13 +754,20 @@ impl Win {
         let hit = |t: &Tab| {
             let p = &self.panes[&t.focus];
             let sh = p.shell.lock().unwrap();
-            [&p.title, &sh.cwd, &sh.branch].iter().any(|x| x.to_lowercase().contains(&needle))
+            [t.name.as_ref().unwrap_or(&p.title), &p.title, &sh.cwd, &sh.branch].iter().any(|x| x.to_lowercase().contains(&needle))
         };
         let shown = self.tabs.iter().enumerate().filter(|(_, t)| needle.is_empty() || hit(t));
-        shown.enumerate().map(|(row, (i, _))| {
+        let mut out: Vec<_> = shown.enumerate().map(|(row, (i, _))| {
             let y = top + (5.0 + row as f32 * CARD) * s - self.side_scroll;
             (i, Rect::new(6.0 * s, y.round(), self.side() - 12.0 * s, (CARD - 8.0) * s))
-        }).collect()
+        }).collect();
+        if let Some(y) = self.lifted().filter(|_| out.len() == self.tabs.len()) {
+            let (a, b) = (out[0].1.y, out[out.len() - 1].1.y);
+            let mut card = out.remove(self.active);
+            card.1.y = y.clamp(a, b).round();
+            out.push(card);
+        }
+        out
     }
 
     /// Mantiene el scroll lateral en rango; con `follow`, muestra la pestaña activa.
@@ -937,8 +1115,8 @@ impl Win {
                 px: self.px(),
                 scale: s,
                 focused: active && self.focused,
-                preedit: if active { &self.preedit } else { "" },
-                mouse: if self.menu.is_none() { self.mouse } else { (-1.0, -1.0) },
+                preedit: if active && !self.renaming() { &self.preedit } else { "" },
+                mouse: if self.menu.is_none() && matches!(self.drag, Drag::None) { self.mouse } else { (-1.0, -1.0) },
             };
             p.draw(q, f, &look);
             if !active {
@@ -965,20 +1143,26 @@ impl Win {
         }
         let (rects, plus) = self.tab_rects();
         let px = (12.0 * s).round() as u16;
-        for (i, r) in rects.iter().enumerate() {
-            let (on, hover) = (i == self.active, r.contains(self.mouse));
+        let lifted = self.lifted().is_some();
+        // La activa, la última: al arrastrarla pasa por encima de las demás.
+        for i in (0..rects.len()).filter(|&i| i != self.active).chain([self.active]) {
+            let r = &rects[i];
+            let (on, hover) = (i == self.active, r.contains(self.mouse) && !lifted);
             if on || hover {
                 q.shape(*r, if on { theme::CARD } else { theme::HOVER }, 7.0 * s, 0.0);
             }
-            let color = if on { theme::FG } else { theme::MUTED };
+            let (title, color, edit) = self.tab_text(i);
             let base = (r.y + r.h / 2.0 + px as f32 * 0.35).round();
             let close = self.close_rect(*r);
             let show_close = hover && r.w > 60.0 * s;
             let room = if show_close { close.x - r.x - 16.0 * s } else { r.w - 24.0 * s };
-            let title = &self.panes[&self.tabs[i].focus].title;
-            let w = gpu::label_width(f, title, px, 0).min(room);
+            let w = gpu::label_width(f, &title, px, 0).min(room);
             let x = (r.x + (r.w - w) / 2.0).min(close.x - 4.0 * s - w).max(r.x + 8.0 * s);
-            q.label(f, title, (x, base), px, 0, room, color);
+            q.label(f, &title, (x, base), px, 0, room, color);
+            if edit {
+                let cx = if color == theme::FAINT { x } else { x + w };
+                q.rect(Rect::new(cx.round(), r.y + 6.0 * s, s.round(), r.h - 12.0 * s), theme::ACCENT);
+            }
             if let Some(c) = self.alert_color(&self.tabs[i]) {
                 let dot = (8.0 * s).round();
                 q.shape(Rect::new((x - dot - 5.0 * s).max(r.x + 2.0 * s).round(), (r.y + (r.h - dot) / 2.0).round(), dot, dot), c, dot / 2.0, 0.0);
@@ -1030,7 +1214,7 @@ impl Win {
             if r.y > h || r.y + r.h < find.y {
                 continue;
             }
-            let (on, hover) = (i == self.active, r.contains(self.mouse));
+            let (on, hover) = (i == self.active, r.contains(self.mouse) && self.lifted().is_none());
             if on {
                 q.shape(r, theme::CARD, 5.0 * s, 0.0);
                 q.shape(r, theme::CARD_EDGE, 5.0 * s, line);
@@ -1065,7 +1249,8 @@ impl Win {
             // Atajo a la derecha; al pasar el ratón, el botón de cerrar.
             let close = self.close_rect(r);
             let key = if i < 8 { format!("⌘{}", i + 1) } else { String::new() };
-            let sub = if sh.at_prompt || p.title == sh.cwd { "" } else { &sh.cwd };
+            let named = tab.name.is_some() || tab.edit.is_some();
+            let sub = if named { &p.title } else if sh.at_prompt || p.title == sh.cwd { "" } else { &sh.cwd };
             let alone = sub.is_empty() && sh.branch.is_empty();
             let (y1, y2) = (r.y + r.h * if alone { 0.5 } else { 0.35 }, r.y + r.h * 0.70);
             if hover {
@@ -1080,18 +1265,32 @@ impl Win {
             let x = icon.x + d + 8.0 * s;
             let room = r.x + r.w - 32.0 * s - x;
             // Una ruta larga se recorta por la izquierda; un título, por la derecha.
-            let mut title = p.title.clone();
-            if sh.at_prompt && title == sh.cwd {
-                let mut n = title.chars().count();
-                while n > 4 && gpu::label_width(f, &title, px, 0) > room {
+            let fit = |f: &mut Fonts, text: &str, px: u16, room: f32| {
+                let mut out = text.to_owned();
+                let mut n = out.chars().count();
+                while text == sh.cwd && n > 4 && gpu::label_width(f, &out, px, 0) > room {
                     n -= 1;
-                    title = pane::tail(&sh.cwd, n);
+                    out = pane::tail(text, n);
                 }
+                out
+            };
+            let (title, color, edit) = self.tab_text(i);
+            let title = if named { title } else { fit(f, &title, px, room) };
+            let w1 = q.label(f, &title, (x, base(y1, px)), px, 0, room, if edit { color } else { theme::FG });
+            if edit {
+                let cx = if color == theme::FAINT { x } else { x + w1 };
+                q.rect(Rect::new(cx.round(), y1 - 8.0 * s, line, 16.0 * s), theme::ACCENT);
             }
-            q.label(f, &title, (x, base(y1, px)), px, 0, room, theme::FG);
-            let sub_room = r.x + r.w - 10.0 * s - x;
+            let (mut x, mut sub_room) = (x, r.x + r.w - 10.0 * s - x);
+            if named && !sh.branch.is_empty() {
+                // Con nombre propio, la carpeta comparte la segunda línea con la rama.
+                let text = fit(f, sub, small, sub_room * 0.55);
+                let used = q.label(f, &text, (x, base(y2, small)), small, 0, sub_room * 0.55, theme::MUTED) + 8.0 * s;
+                (x, sub_room) = (x + used, sub_room - used);
+            }
             if sh.branch.is_empty() {
-                q.label(f, sub, (x, base(y2, small)), small, 0, sub_room, theme::MUTED);
+                let sub = fit(f, sub, small, sub_room);
+                q.label(f, &sub, (x, base(y2, small)), small, 0, sub_room, theme::MUTED);
             } else {
                 q.icon(f, "arrow.triangle.branch", (8.5 * s) as u16, (x + 4.0 * s, y2), theme::MUTED);
                 q.label(f, &sh.branch, (x + 12.0 * s, base(y2, small)), small, 0, sub_room - 12.0 * s, theme::MUTED);
@@ -1101,7 +1300,10 @@ impl Win {
         if let (Some(u), Some(r)) = (&self.usage, self.usage_rect()) {
             self.build_usage(q, f, u, r);
         }
-        q.rect(Rect::new(w - line, bar, line, h - bar), theme::ICON);
+        let dragging = matches!(self.drag, Drag::Side(_));
+        let edge = dragging || self.menu.is_none() && matches!(self.drag, Drag::None) && self.on_side_edge(self.mouse);
+        let (line, color) = if edge { (2.0 * line, theme::ACCENT) } else { (line, theme::ICON) };
+        q.rect(Rect::new(w - line, bar, line, h - bar), color);
     }
 
     fn zoom_font(&mut self, sh: &mut Shared, pt: f32) {
@@ -1156,6 +1358,10 @@ impl Win {
                 },
                 "v" => {
                     if let Some(s) = mac::clipboard() {
+                        if self.renaming() {
+                            self.rename_key(sh, &Key::Character("".into()), Some(&s));
+                            return Ok(Some(Action::None));
+                        }
                         if let Some(q) = &mut self.search {
                             q.extend(s.chars().filter(|c| !c.is_control()));
                             return Ok(Some(Action::None));
@@ -1176,8 +1382,13 @@ impl Win {
                     self.search = None;
                     self.relayout(sh);
                 },
-                "p" if self.sidebar => self.search = Some(String::new()),
+                "p" if self.sidebar => {
+                    self.end_rename(self.active, true);
+                    self.search = Some(String::new());
+                },
+                "r" if shift && !repeat => self.start_rename(),
                 "f" => {
+                    self.end_rename(self.active, true);
                     self.search = None;
                     self.pane().open_find();
                 },
@@ -1285,6 +1496,10 @@ impl Win {
             self.window.request_redraw();
             return Ok(Action::None);
         }
+        if self.renaming() {
+            self.rename_key(sh, &ev.logical_key, ev.text_with_all_modifiers());
+            return Ok(Action::None);
+        }
         if self.search.is_some() {
             self.search_key(sh, &ev.logical_key, ev.text_with_all_modifiers());
             return Ok(Action::None);
@@ -1322,6 +1537,20 @@ impl Win {
         let again = self.click.0.elapsed() < Duration::from_millis(400) && near(self.click.1);
         self.click = (Instant::now(), pos, if again { self.click.2 + 1 } else { 1 });
 
+        if self.renaming() {
+            self.end_rename(self.active, true);
+            self.sync_title();
+            sh.touch();
+        }
+        if button == MouseButton::Left && self.on_side_edge(pos) {
+            self.usage_open = false;
+            if self.click.2 == 2 {
+                self.set_side(sh, sh.cfg.sidebar_width);
+            } else {
+                self.drag = Drag::Side(pos.0 - self.side());
+            }
+            return Ok(Action::None);
+        }
         if self.usage_rect().is_some_and(|r| r.contains(pos)) {
             self.toggle_usage(sh);
             return Ok(Action::None);
@@ -1346,7 +1575,7 @@ impl Win {
                 if button == MouseButton::Middle || self.close_rect(r).contains(pos) {
                     return Ok(self.request_close_tab(sh, i));
                 }
-                self.select_tab(sh, i);
+                self.press_tab(sh, i, button);
             }
             return Ok(Action::None);
         }
@@ -1367,7 +1596,7 @@ impl Win {
                 if button == MouseButton::Middle || on_x {
                     return Ok(self.request_close_tab(sh, i));
                 }
-                self.select_tab(sh, i);
+                self.press_tab(sh, i, button);
             } else if button != MouseButton::Left {
             } else if plus.contains(pos) {
                 let cwd = self.pane().cwd();
@@ -1388,6 +1617,16 @@ impl Win {
         self.tabs[self.active].focus = id;
         self.sync_title();
         if self.panes[&id].click_find(pos, self.scale) {
+            return Ok(Action::None);
+        }
+        if let Some(act) = self.panes[&id].act_at(pos) {
+            if button == MouseButton::Left && let Some(text) = self.panes[&id].act(act) {
+                // Las pruebas no tocan el portapapeles.
+                #[cfg(feature = "selftest")]
+                sh.notes.push(format!("copiado | {text}"));
+                #[cfg(not(feature = "selftest"))]
+                mac::set_clipboard(&text);
+            }
             return Ok(Action::None);
         }
         if let Some((chip, r)) = self.panes[&id].chip_at(pos) {
@@ -1428,6 +1667,11 @@ impl Win {
     }
 
     fn mouse_up(&mut self) {
+        // Vuelven los botones de los bloques, y la pestaña arrastrada a su sitio.
+        self.window.request_redraw();
+        if self.lifted().is_some() {
+            self.window.set_cursor(CursorIcon::Default);
+        }
         if let Drag::Select(id) = self.drag
             && self.click.2 == 1
             && let Some(p) = self.panes.get(&id)
@@ -1458,9 +1702,13 @@ impl Win {
         let side = self.side();
         let chrome = |p: (f32, f32)| p.1 < bar || p.0 < side;
         let chip = |w: &Self, p| w.pane_at(p).is_some_and(|id| w.panes[&id].chip_at(p).is_some());
-        let was = chrome(self.mouse) || chip(self, self.mouse)
+        let was = chrome(self.mouse) || self.on_side_edge(self.mouse) || chip(self, self.mouse)
             || self.pane_at(self.mouse).is_some_and(|id| self.panes[&id].over_find(self.mouse, self.scale));
+        let hover = |w: &Self, p| w.pane_at(p).map(|id| (id, w.panes[&id].hover(p)));
+        let was = was || hover(self, self.mouse) != hover(self, pos);
         self.mouse = pos;
+        let on_act = self.pane_at(pos).is_some_and(|id| self.panes[&id].act_at(pos).is_some());
+        let on_edge = self.on_side_edge(pos);
         let on_chip = chip(self, pos);
         let on_find = self.pane_at(pos).is_some_and(|id| self.panes[&id].over_find(pos, self.scale));
         if self.dialog.is_some() || self.usage_open && self.usage_panel().contains(pos) {
@@ -1499,14 +1747,20 @@ impl Win {
                 self.tabs[self.active].root.set_ratio(&path, v);
                 self.relayout(sh);
             },
+            Drag::Side(grab) => {
+                let width = (pos.0 - *grab) / self.scale;
+                self.set_side(sh, width);
+            },
+            Drag::Tab { .. } => self.drag_tab(sh),
             Drag::None => {
-                if chrome(pos) || on_chip || on_find || was {
+                if chrome(pos) || on_edge || on_chip || on_find || was {
                     self.window.request_redraw();
                 }
                 let icon = match self.divider_at(pos) {
+                    _ if on_edge => CursorIcon::ColResize,
                     Some(d) if d.vertical => CursorIcon::ColResize,
                     Some(_) => CursorIcon::RowResize,
-                    None if on_chip => CursorIcon::Pointer,
+                    None if on_chip || on_act && !on_find => CursorIcon::Pointer,
                     None if chrome(pos) || on_find => CursorIcon::Default,
                     None => CursorIcon::Text,
                 };
@@ -1635,6 +1889,8 @@ impl Win {
                 self.preedit.clear();
                 if self.menu.is_some() {
                     self.menu_key(&Key::Character("".into()), Some(&s));
+                } else if self.renaming() {
+                    self.rename_key(sh, &Key::Character("".into()), Some(&s));
                 } else if self.search.is_some() {
                     self.search_key(sh, &Key::Character("".into()), Some(&s));
                 } else if self.finding() {

@@ -15,6 +15,8 @@ pub struct Config {
     pub blocks: bool,
     /// Pestañas en una barra lateral (o arriba, si es `false`).
     pub sidebar: bool,
+    /// Ancho inicial de la barra lateral, en puntos.
+    pub sidebar_width: f32,
     /// Avisar al cerrar si hay algo ejecutándose.
     pub confirm_close: bool,
     /// Recuperar ventanas y pestañas al abrir.
@@ -31,7 +33,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { font: None, font_size: 13.0, scrollback: 5000, shell: None, cursor: "beam".into(), blocks: true, sidebar: true, confirm_close: true, restore: true, suggestions: true, colors: true, claude_usage: true, notify_after: 30 }
+        Self { font: None, font_size: 13.0, scrollback: 5000, shell: None, cursor: "beam".into(), blocks: true, sidebar: true, sidebar_width: 246.0, confirm_close: true, restore: true, suggestions: true, colors: true, claude_usage: true, notify_after: 30 }
     }
 }
 
@@ -62,6 +64,7 @@ impl Config {
                 "cursor" => c.cursor = v.into(),
                 "blocks" => c.blocks = v != "false",
                 "sidebar" => c.sidebar = v != "false",
+                "sidebar_width" => c.sidebar_width = v.parse().unwrap_or(c.sidebar_width).clamp(180.0, 480.0),
                 "confirm_close" => c.confirm_close = v != "false",
                 "restore" => c.restore = v != "false",
                 "claude_usage" => c.claude_usage = v != "false",

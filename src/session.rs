@@ -15,6 +15,8 @@ pub struct TabState {
     pub root: Tree,
     /// Panel con el foco, por orden de aparición.
     pub focus: usize,
+    /// Nombre puesto a mano.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +25,8 @@ pub struct WindowState {
     pub frame: Option<[f64; 4]>,
     pub font: f32,
     pub sidebar: bool,
+    /// Ancho de la barra lateral en puntos; `None` en sesiones antiguas.
+    pub side_width: Option<f32>,
     pub active: usize,
     pub focused: bool,
     pub tabs: Vec<TabState>,
@@ -38,8 +42,14 @@ pub fn encode(windows: &[WindowState]) -> String {
             s, "window {} {} {} {} {} {} {} {}",
             f[0], f[1], f[2], f[3], w.font, w.sidebar as u8, w.active, w.focused as u8,
         );
+        if let Some(width) = w.side_width {
+            let _ = writeln!(s, "side {width}");
+        }
         for t in &w.tabs {
             let _ = writeln!(s, "tab {}", t.focus);
+            if let Some(name) = &t.name {
+                let _ = writeln!(s, "name {}", name.replace(char::is_control, " "));
+            }
             encode_tree(&t.root, &mut s);
         }
     }
@@ -71,10 +81,15 @@ pub fn decode(s: &str) -> Option<Vec<WindowState>> {
     while let Some(line) = lines.next() {
         let n = line.strip_prefix("window ")?.split(' ').map(|n| n.parse::<f64>().ok().filter(|n| n.is_finite()));
         let [x, y, w, h, font, sidebar, active, focused] = n.collect::<Option<Vec<_>>>()?.try_into().ok()?;
+        let side_width = match lines.next_if(|l| l.starts_with("side ")) {
+            Some(l) => Some(l[5..].parse::<f32>().ok().filter(|n| n.is_finite())?),
+            None => None,
+        };
         let mut tabs = Vec::new();
         while let Some(t) = lines.next_if(|l| l.starts_with("tab ")) {
+            let name = lines.next_if(|l| l.starts_with("name ")).map(|l| l[5..].to_owned());
             let root = decode_tree(&mut lines, 0)?;
-            tabs.push(TabState { root, focus: t[4..].parse().ok()? });
+            tabs.push(TabState { root, focus: t[4..].parse().ok()?, name });
         }
         if tabs.is_empty() {
             return None;
@@ -83,6 +98,7 @@ pub fn decode(s: &str) -> Option<Vec<WindowState>> {
             frame: (w >= 100.0 && h >= 100.0).then_some([x, y, w, h]),
             font: (font as f32).clamp(7.0, 40.0),
             sidebar: sidebar != 0.0,
+            side_width,
             active: (active as usize).min(tabs.len() - 1),
             focused: focused != 0.0,
             tabs,
@@ -150,14 +166,15 @@ mod tests {
             frame: Some([-10.5, 20.0, 900.0, 600.0]),
             font: 14.0,
             sidebar: true,
+            side_width: Some(300.0),
             active: 1,
             focused: true,
             tabs: vec![
-                TabState { root: pane("/tmp/con espacios/ñ"), focus: 0 },
-                TabState { root: split(true, 0.25, pane("/a"), split(false, 0.5, pane(""), pane("/c"))), focus: 2 },
+                TabState { root: pane("/tmp/con espacios/ñ"), focus: 0, name: Some("servidor · ñ".into()) },
+                TabState { root: split(true, 0.25, pane("/a"), split(false, 0.5, pane(""), pane("/c"))), focus: 2, name: None },
             ],
         };
-        let all = vec![w.clone(), WindowState { frame: None, focused: false, ..w }];
+        let all = vec![w.clone(), WindowState { frame: None, focused: false, side_width: None, ..w }];
         assert_eq!(decode(&encode(&all)), Some(all));
         assert_eq!(decode(&encode(&[])), Some(vec![]));
     }

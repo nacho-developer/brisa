@@ -3,6 +3,8 @@
 use alacritty_terminal::term::cell::Cell;
 
 pub const MARK: &str = "brisa:";
+/// Enlace que llevan las celdas de la orden escrita.
+const CMD: &str = "brisa-cmd:";
 
 /// Se actualiza desde el hilo del PTY con el terminal bloqueado, así que
 /// siempre concuerda con lo que hay en la rejilla.
@@ -50,6 +52,16 @@ impl Shell {
             _ => None,
         }
     }
+}
+
+/// Orden completa que se va a ejecutar, si el título la trae.
+pub fn command(title: &str, token: &str) -> Option<String> {
+    let text = title.strip_prefix("brisa-")?.strip_prefix(token)?.strip_prefix(";cmd;")?;
+    Some(text.replace("%09", "\t").replace("%0A", "\n").replace("%3B", ";").replace("%25", "%"))
+}
+
+pub fn is_command(cell: &Cell) -> bool {
+    cell.hyperlink().is_some_and(|h| h.uri() == CMD)
 }
 
 /// Marca de prompt en una celda: (identificador, resultado del comando anterior).
@@ -111,6 +123,13 @@ mod tests {
         assert!(s.finished.is_some() && s.cmd.is_empty());
         assert!(s.update("brisa-X;run;rm", "T").is_none());
         assert!(s.update("vim", "T").is_none());
+    }
+
+    #[test]
+    fn commands() {
+        assert_eq!(command("brisa-T;cmd;a%3B b%0A%2509%09c", "T").as_deref(), Some("a; b\n%09\tc"));
+        assert_eq!(command("brisa-X;cmd;rm", "T"), None);
+        assert_eq!(command("brisa-T;run;ls", "T"), None);
     }
 
     #[test]

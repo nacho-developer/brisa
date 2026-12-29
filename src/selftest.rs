@@ -3,6 +3,7 @@
 //! `drag X Y X2 Y2`, `wheel LINEAS`, `resize ANCHO ALTO`, `preedit TEXTO`,
 //! `search TEXTO`, `enter`, `dialog enter|esc`, `closewindow`,
 //! `chip node|folder|branch`, `menu enter|esc|up|down|TEXTO`, `row N`,
+//! `act N command|output|repeat` (bloque N desde el último), `rename enter|esc|TEXTO`,
 //! `state`, `shot RUTA`, `quit`.
 
 use std::io::BufRead;
@@ -111,6 +112,36 @@ impl App {
                 action = w.mouse_down(sh, MouseButton::Left).expect("clic");
                 w.mouse_up();
             },
+            // Pone el ratón en un bloque y pulsa uno de sus botones.
+            "act" => {
+                let (n, want) = arg.split_once(' ').expect("act N BOTÓN");
+                let at = w.pane().block_center(n.parse().expect("bloque"));
+                w.mouse_move(sh, at);
+                w.draw(sh);
+                let acts = w.pane().acts();
+                println!("{:?}", acts.iter().map(|a| a.0).collect::<Vec<_>>());
+                if let Some((_, r)) = acts.iter().find(|a| format!("{:?}", a.0).to_lowercase() == want) {
+                    w.mouse_move(sh, (r.x + r.w / 2.0, r.y + r.h / 2.0));
+                    action = w.mouse_down(sh, MouseButton::Left).expect("clic");
+                    w.mouse_up();
+                }
+            },
+            "rename" => {
+                let key = match arg {
+                    "enter" => Key::Named(NamedKey::Enter),
+                    "esc" => Key::Named(NamedKey::Escape),
+                    "back" => Key::Named(NamedKey::Backspace),
+                    _ => Key::Character("".into()),
+                };
+                w.rename_key(sh, &key, Some(arg));
+            },
+            // Arrastra sin soltar, para la captura; `drop` suelta.
+            "lift" => {
+                w.mouse_move(sh, (nums[0] * s, nums[1] * s));
+                action = w.mouse_down(sh, MouseButton::Left).expect("clic");
+                w.mouse_move(sh, (nums[2] * s, nums[3] * s));
+            },
+            "drop" => w.mouse_up(),
             "hide" => return w.release(sh),
             "front" => w.window.set_window_level(winit::window::WindowLevel::AlwaysOnTop),
             "find" => {
@@ -132,7 +163,7 @@ impl App {
                 let t = &w.tabs[w.active];
                 let shell = w.pane().shell.lock().unwrap().clone();
                 println!(
-                    "windows={windows} tabs={} active={} panes={} size={}x{} title={:?} cwd={:?} selection={:?} prompt={} branch={:?} node={:?} cards={} dialog={:?} usage={:?} menu={:?} find={:?} visible={:?} notes={:?} alerts={:?}",
+                    "windows={windows} tabs={} active={} panes={} size={}x{} title={:?} cwd={:?} selection={:?} prompt={} branch={:?} node={:?} cards={} dialog={:?} usage={:?} menu={:?} find={:?} visible={:?} notes={:?} alerts={:?} side={} names={:?}",
                     w.tabs.len(), w.active, t.root.leaves().len(), w.pane().size.num_cols,
                     w.pane().size.num_lines, w.pane().title, w.pane().cwd().unwrap_or_default(), w.pane().selection(),
                     shell.at_prompt, shell.branch, shell.node, w.cards().len(), w.dialog.as_ref().map(|d| &d.running),
@@ -141,6 +172,7 @@ impl App {
                     w.pane().find.borrow().as_ref().map(|f| (f.query.as_str(), f.current + 1, f.matches.len(), f.typing)),
                     w.pane().find_visible(),
                     sh.notes, w.tabs.iter().map(|t| t.root.leaves().iter().find_map(|l| w.panes[l].alert)).collect::<Vec<_>>(),
+                    w.side() / s, (0..w.tabs.len()).map(|i| w.tab_title(i)).collect::<Vec<_>>(),
                 );
             },
             "shot" => {

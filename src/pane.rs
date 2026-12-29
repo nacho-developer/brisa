@@ -1,7 +1,7 @@
 //! Un panel: PTY + emulador + dibujo de la rejilla.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::cell::{Cell as StdCell, RefCell};
@@ -28,7 +28,7 @@ use crate::UserEvent;
 use crate::config::Config;
 use crate::font::{BOLD, Fonts, ITALIC, Metrics};
 use crate::gpu::{Quads, Rect};
-use crate::shell::{Mark, Shell, duration};
+use crate::shell::{self, Mark, Shell, duration};
 use crate::theme::{self, alpha};
 use crate::tint::{self, Tint};
 
@@ -44,6 +44,17 @@ pub enum Alert {
 /// Título con el que nos avisan los ganchos de Claude Code.
 pub const CLAUDE_HOOK: &str = "brisa-claude;";
 
+/// Lo que se puede hacer con un bloque.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Act {
+    Command,
+    Output,
+    Repeat,
+}
+
+/// Órdenes ejecutadas, por el identificador de su bloque.
+type Commands = Arc<Mutex<VecDeque<(String, String)>>>;
+
 #[derive(Clone)]
 pub struct Listener {
     id: u64,
@@ -52,6 +63,7 @@ pub struct Listener {
     pending: Arc<AtomicBool>,
     shell: Arc<Mutex<Shell>>,
     token: Arc<str>,
+    commands: Commands,
 }
 
 impl EventListener for Listener {
@@ -69,6 +81,14 @@ impl EventListener for Listener {
                 return;
             },
             Event::Title(t) => {
+                if let Some(cmd) = shell::command(&t, &self.token) {
+                    let mut all = self.commands.lock().unwrap();
+                    if all.len() >= 2000 {
+                        all.pop_front();
+                    }
+                    all.push_back((self.shell.lock().unwrap().id.clone(), cmd));
+                    return;
+                }
                 let own = self.shell.lock().unwrap().update(&t, &self.token);
                 Event::Title(own.unwrap_or(t))
             },
@@ -132,6 +152,8 @@ struct Block {
     result: Option<(i32, u64)>,
     /// Última fila de la línea de contexto.
     head: Option<Row>,
+    /// Su última línea.
+    last: i32,
 }
 
 /// Dónde se dibujó cada fila en el último frame (en píxeles de la ventana).
@@ -148,6 +170,16 @@ struct View {
     chips: Vec<(Chip, Rect)>,
     /// Última línea que se muestra como salida.
     end: i32,
+    /// Botones del bloque bajo el ratón, y su identificador.
+    acts: Vec<(Act, Rect)>,
+    act_id: String,
+}
+
+impl View {
+    fn block_at(&self, area: Rect, pos: (f32, f32)) -> Option<usize> {
+        let hit = |b: &Block| pos.1 >= b.top && pos.1 < b.bottom.min(self.bottom);
+        area.contains(pos).then(|| self.blocks.iter().position(hit))?
+    }
 }
 
 pub struct Pane {
@@ -164,6 +196,9 @@ pub struct Pane {
     view: RefCell<View>,
     pub find: RefCell<Option<Find>>,
     pub alert: Option<Alert>,
+    commands: Commands,
+    /// Lo último que se ha copiado, mientras el ratón siga en ese bloque.
+    copied: RefCell<Option<(String, Act)>>,
     colors: bool,
     tx: EventLoopSender,
     pending: Arc<AtomicBool>,
@@ -249,7 +284,8 @@ impl Pane {
         let pid = pty.child().id();
         let pending = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Shell::default()));
-        let listener = Listener { id, proxy, pending: pending.clone(), shell: state.clone(), token };
+        let commands = Commands::default();
+        let listener = Listener { id, proxy, pending: pending.clone(), shell: state.clone(), token, commands: commands.clone() };
         let shape = match cfg.cursor.as_str() {
             "block" => CursorShape::Block,
             "underline" => CursorShape::Underline,
@@ -280,6 +316,8 @@ impl Pane {
             pending,
             find: RefCell::default(),
             alert: None,
+            commands,
+            copied: RefCell::default(),
             colors: cfg.colors,
             pid,
         })
@@ -327,6 +365,62 @@ impl Pane {
         if self.shell.lock().unwrap().at_prompt {
             self.input(format!("\x1b[9001~{cmd}\r").into_bytes());
         }
+    }
+
+    /// Repite una orden. Va como texto pegado: puede tener varias líneas o tabuladores.
+    fn repeat(&self, cmd: &str) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        if self.shell.lock().unwrap().at_prompt {
+            self.input([b"\x1b[9001~", &paste_bytes(cmd, bracketed)[..], b"\r"].concat());
+        }
+    }
+
+    /// Bloque y botón bajo el ratón, para saber cuándo redibujar.
+    pub fn hover(&self, pos: (f32, f32)) -> (Option<usize>, Option<Act>) {
+        (self.view.borrow().block_at(self.rect, pos), self.act_at(pos))
+    }
+
+    pub fn act_at(&self, pos: (f32, f32)) -> Option<Act> {
+        self.view.borrow().acts.iter().find(|a| a.1.contains(pos)).map(|a| a.0)
+    }
+
+    /// Hace lo que dice un botón de bloque; devuelve el texto que hay que copiar.
+    pub fn act(&self, act: Act) -> Option<String> {
+        let id = self.view.borrow().act_id.clone();
+        let text = match act {
+            Act::Output => {
+                // La salida puede haberse movido desde el último frame: se busca por marca.
+                let t = self.term.lock();
+                let is_head = |l: &i32| Mark::of(&t.grid()[Line(*l)][Column(0)]).is_some_and(|k| k.id == id);
+                let head = (t.topmost_line().0..=t.bottommost_line().0).rev().find(is_head)?;
+                let (a, b) = output(&t, head)?;
+                t.bounds_to_string(Point::new(Line(a), Column(0)), Point::new(Line(b), t.last_column()))
+            },
+            _ => self.command(&id)?,
+        };
+        if act == Act::Repeat {
+            self.repeat(&text);
+            return None;
+        }
+        self.copied.replace(Some((id, act)));
+        Some(text)
+    }
+
+    fn command(&self, id: &str) -> Option<String> {
+        self.commands.lock().unwrap().iter().rev().find(|c| c.0 == id).map(|c| c.1.clone())
+    }
+
+    /// Centro de la parte visible de un bloque, contando desde el último.
+    #[cfg(feature = "selftest")]
+    pub fn block_center(&self, i: usize) -> (f32, f32) {
+        let v = self.view.borrow();
+        let b = &v.blocks[i];
+        (self.rect.x + 60.0, (b.top.max(self.rect.y) + b.bottom.min(v.bottom)) / 2.0)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn acts(&self) -> Vec<(Act, Rect)> {
+        self.view.borrow().acts.clone()
     }
 
     pub fn paste(&self, text: &str) {
@@ -544,6 +638,7 @@ impl Pane {
         let limit = r.y - reach;
         let mut head = None;
         let mut l = end;
+        let mut from = end;
         while l >= first && y > limit {
             y -= ch;
             if y < bottom && y > limit - ch {
@@ -553,7 +648,8 @@ impl Pane {
                 head.get_or_insert(Row { line: l, y });
                 if l == first || mark(l - 1).is_none_or(|p| p.id != k.id) {
                     let top = y - above;
-                    v.blocks.push(Block { top, bottom: low, result, head: head.take() });
+                    v.blocks.push(Block { top, bottom: low, result, head: head.take(), last: from });
+                    from = l - 1;
                     result = k.result;
                     low = top;
                     y = top - below;
@@ -563,7 +659,7 @@ impl Pane {
         }
         if l >= first && low > limit {
             // Bloque cortado por el borde superior.
-            v.blocks.push(Block { top: limit - 1.0, bottom: low, result, head });
+            v.blocks.push(Block { top: limit - 1.0, bottom: low, result, head, last: from });
         }
         v.top = if l < first { Some(y) } else { None };
         v.bottom = bottom;
@@ -684,6 +780,8 @@ impl Pane {
             }
         }
 
+        self.draw_acts(q, f, &term, &sh, &mut v, find.is_some(), look);
+
         // Panel de entrada.
         q.clip(self.rect);
         if let Some(p) = v.panel {
@@ -742,6 +840,54 @@ impl Pane {
             self.draw_find(q, f, fd, composing, look);
         }
         self.view.replace(v);
+    }
+
+    /// Botones del bloque bajo el ratón: copiar la orden, copiar la salida y repetir.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_acts(&self, q: &mut Quads, f: &mut Fonts, t: &Term<Listener>, sh: &Shell, v: &mut View, finding: bool, look: &Look) {
+        let s = look.scale;
+        let block = v.block_at(self.rect, look.mouse).map(|i| &v.blocks[i]);
+        // El que sigue en marcha es de la aplicación que lo ocupa.
+        let found = block.and_then(|b| Some((b, header(t, b.last)?))).filter(|(_, (id, _))| *id != sh.id);
+        let Some((b, (id, head))) = found else {
+            self.copied.replace(None);
+            return;
+        };
+        self.copied.borrow_mut().take_if(|c| c.0 != id);
+        let command = self.command(&id).is_some();
+        let list = [
+            (Act::Command, "terminal", "Copiar orden", command),
+            (Act::Output, "doc.on.doc", "Copiar salida", output(t, head).is_some()),
+            (Act::Repeat, "arrow.clockwise", "Repetir orden", command && sh.at_prompt),
+        ];
+        let list: Vec<_> = list.into_iter().filter(|a| a.3).collect();
+        let (d, gap) = ((24.0 * s).round(), (3.0 * s).round());
+        let (w, h) = (list.len() as f32 * d + 2.0 * gap, d + 2.0 * gap);
+        let top = self.rect.y + if finding { find_height(s) } else { 0.0 };
+        let y = (b.top.max(top) + 6.0 * s).round();
+        if list.is_empty() || y + h > b.bottom.min(v.bottom) {
+            return;
+        }
+        let card = Rect::new((self.rect.x + self.rect.w - w - 12.0 * s).round(), y, w, h);
+        q.shape(card, theme::HOVER, 7.0 * s, 0.0);
+        q.shape(card, theme::CHIP_EDGE, 7.0 * s, s.round());
+        for (i, (act, icon, name, _)) in list.into_iter().enumerate() {
+            let r = Rect::new(card.x + gap + i as f32 * d, y + gap, d, d);
+            let done = self.copied.borrow().as_ref().is_some_and(|c| c.1 == act);
+            if r.contains(look.mouse) {
+                q.shape(r, theme::ICON_ON, 5.0 * s, 0.0);
+                let (text, px) = (if done { "Copiado" } else { name }, (11.0 * s) as u16);
+                let tw = crate::gpu::label_width(f, text, px, 0);
+                let tip = Rect::new((card.x - tw - 22.0 * s).round(), y, (tw + 16.0 * s).round(), h);
+                q.shape(tip, theme::HOVER, 7.0 * s, 0.0);
+                q.shape(tip, theme::CHIP_EDGE, 7.0 * s, s.round());
+                q.label(f, text, (tip.x + 8.0 * s, (y + h / 2.0 + px as f32 * 0.35).round()), px, 0, tw + 1.0, theme::FG);
+            }
+            let (icon, color) = if done { ("checkmark", theme::LIME) } else { (icon, theme::FG) };
+            q.icon(f, icon, (11.0 * s) as u16, (r.x + d / 2.0, r.y + d / 2.0), color);
+            v.acts.push((act, r));
+        }
+        v.act_id = id;
     }
 
     /// Abre el buscador, o le devuelve el teclado. Parte de lo seleccionado.
@@ -858,6 +1004,29 @@ impl Pane {
         }
         out
     }
+}
+
+/// Cabecera del bloque al que pertenece una línea: identificador y su última fila.
+fn header(t: &Term<Listener>, line: i32) -> Option<(String, i32)> {
+    (t.topmost_line().0..=line).rev().find_map(|l| Some((Mark::of(&t.grid()[Line(l)][Column(0)])?.id, l)))
+}
+
+/// Primera y última línea de la salida del bloque cuya cabecera acaba en `head`.
+fn output(t: &Term<Listener>, head: i32) -> Option<(i32, i32)> {
+    /// Una orden de varias líneas puede tener huecos sin marca.
+    const GAP: i32 = 50;
+    let row = |l: i32| &t.grid()[Line(l)];
+    let bottom = t.bottommost_line().0;
+    let next = (head + 1..=bottom).find(|&l| Mark::of(&row(l)[Column(0)]).is_some()).unwrap_or(bottom + 1);
+    let last = (head + 1..next).rev().find(|&l| !row(l).is_clear())?;
+    let (mut cmd, mut l) = (head, head + 1);
+    while l <= last && l - cmd <= GAP {
+        if row(l).into_iter().any(shell::is_command) {
+            cmd = l;
+        }
+        l += 1;
+    }
+    (cmd < last).then_some((cmd + 1, last))
 }
 
 /// Lo común a todas las filas de un frame.

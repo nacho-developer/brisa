@@ -27,8 +27,13 @@ Terminal ligera para macOS, inspirada en el diseño de Warp. Rust, Metal y CoreT
 | `⌘F` | Buscar en la salida; `↩` / `⇧↩` (o `⌘G` / `⌘⇧G`) van hacia arriba / abajo |
 | `⌘B` | Mostrar / ocultar la barra lateral |
 | `⌘P` | Buscar pestaña (`↩` abre la primera) |
+| `⌘⇧R` | Renombrar la pestaña (o doble clic en ella) |
 | `⌘U` | Uso de Claude Code |
 | `⌘↩` | Pantalla completa |
+
+Arrastra el borde de la barra lateral para cambiar su ancho; doble clic lo devuelve al inicial. Se recuerda en cada ventana.
+
+Arrastra una pestaña para cambiarla de sitio. Al renombrarla, `↩` guarda, `Esc` descarta y un nombre vacío devuelve el automático. El orden y los nombres se conservan al volver a abrir.
 
 Con una app que captura el ratón (vim, htop), mantén `⇧` para seleccionar texto.
 
@@ -44,6 +49,7 @@ cursor = "beam"           # beam, block o underline
 shell = "/bin/zsh"        # por defecto, $SHELL
 blocks = true             # bloques y entrada fija abajo (solo zsh); false = tu prompt normal
 sidebar = true            # pestañas en el lateral; false = arriba
+sidebar_width = 246       # ancho inicial del lateral, de 180 a 480
 confirm_close = true      # avisar al cerrar si hay algo en marcha
 restore = true            # recuperar ventanas y pestañas al abrir
 suggestions = true        # sugerencia en gris al escribir (solo zsh con blocks)
@@ -55,6 +61,10 @@ claude_usage = true       # uso de Claude Code en la barra lateral
 ## Etiquetas
 
 Clic en la carpeta, la rama o la versión de Node para cambiarla: escribe para filtrar, `↑` `↓` y `↩` o clic para elegir. Se ejecuta la orden normal (`cd`, `git switch`, `fnm use` o `nvm use`) y lo que tuvieras a medio escribir vuelve después. Las carpetas ocultas aparecen al buscar un punto.
+
+## Bloques
+
+Al pasar el ratón por un comando terminado aparecen sus botones: copiar la orden, copiar la salida y repetirla. Repetir ejecuta la misma orden en la carpeta actual, y lo que tuvieras a medio escribir vuelve después. Solo se puede con las órdenes de esta sesión (zsh con `blocks`).
 
 ## Sugerencias
 
@@ -109,7 +119,7 @@ El pie de la barra lateral muestra el gasto de hoy y los límites del plan; clic
 ```sh
 cargo test
 cargo build --release --features selftest --target-dir target/selftest
-for t in ui session usage suggest menu find notify colors; do python3 tests/$t.py; done
+for t in ui session usage suggest menu find notify colors tabs blocks; do python3 tests/$t.py & done; wait
 ```
 
 ## Licencia

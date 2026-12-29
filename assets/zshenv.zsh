@@ -60,6 +60,16 @@ if [[ -o interactive && -n $_brisa_token ]]; then
   _brisa_preexec() {
     emulate -L zsh
     _brisa_t=$EPOCHREALTIME
+    # Cierra la marca de la orden: lo que venga ahora ya es salida.
+    print -rn -- $'\e]8;;\a'
+    # La orden entera, para copiarla o repetirla desde su bloque.
+    local full=${1%$'\n'}
+    full=${full//\%/%25}
+    full=${full//;/%3B}
+    full=${full//$'\n'/%0A}
+    full=${full//$'\t'/%09}
+    [[ -n $full && $#full -le 20000 && $full != *[[:cntrl:]]* ]] &&
+      print -rn -- $'\e]2;brisa-'"$_brisa_token;cmd;$full"$'\a'
     local cmd=${1%%$'\n'*}
     print -rn -- $'\e]2;brisa-'"$_brisa_token;run;${(V)cmd[1,120]}"$'\a'
   }
@@ -71,7 +81,8 @@ if [[ -o interactive && -n $_brisa_token ]]; then
   }
 
   # El prompt es una línea de contexto (marcada con un hipervínculo OSC 8 que
-  # lleva el resultado del comando anterior) y debajo la línea de edición.
+  # lleva el resultado del comando anterior) y debajo la línea de edición, con
+  # otra marca que permite saber dónde acaba la orden y empieza su salida.
   _brisa_precmd() {
     local code=$? subst=''
     [[ -o prompt_subst ]] && subst=1
@@ -114,7 +125,7 @@ if [[ -o interactive && -n $_brisa_token ]]; then
     # Con prompt_subst, una rama llamada $(orden) se ejecutaría: se pasa por variable.
     local ctx=$_brisa_ctx
     [[ -n $subst ]] && ctx='${_brisa_ctx}'
-    PROMPT=$'%{\e]8;id=b'"$id"$';brisa:'"$meta"$'\a%}%F{246}'"$ctx"$'%f%{\e]8;;\a%}\n'
+    PROMPT=$'%{\e]8;id=b'"$id"$';brisa:'"$meta"$'\a%}%F{246}'"$ctx"$'%f%{\e]8;;\a%}\n%{\e]8;;brisa-cmd:\a%}'
     RPROMPT=''
     (( ${+PROMPT_EOL_MARK} )) || typeset -g PROMPT_EOL_MARK=''
     # El comando se escribe en negrita, y así queda en su bloque.
