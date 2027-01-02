@@ -708,7 +708,7 @@ impl Win {
     /// Sin contar la que se arrastra, que va con el ratón.
     fn tab_rects_still(&self) -> (Vec<Rect>, Rect) {
         let s = self.scale;
-        let left = if self.fullscreen { 46.0 } else { 118.0 } * s;
+        let left = if self.fullscreen { 76.0 } else { 148.0 } * s;
         let (y, h, gap) = (5.0 * s, (BAR - 10.0) * s, 4.0 * s);
         let avail = self.size.width as f32 - left - 44.0 * s;
         let w = (avail / self.tabs.len() as f32 - gap).clamp(24.0 * s, 200.0 * s).floor();
@@ -720,6 +720,12 @@ impl Win {
     fn toggle_rect(&self) -> Rect {
         let s = self.scale;
         Rect::new(if self.fullscreen { 10.0 } else { 82.0 } * s, 6.0 * s, 26.0 * s, (BAR - 12.0) * s)
+    }
+
+    /// Botón que abre la carpeta de trabajo en el Finder.
+    fn folder_rect(&self) -> Rect {
+        let t = self.toggle_rect();
+        Rect::new(t.x + t.w + 4.0 * self.scale, t.y, t.w, t.h)
     }
 
     fn find_rect(&self) -> Rect {
@@ -1138,6 +1144,11 @@ impl Win {
         }
         let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
         q.icon(f, "sidebar.left", (13.0 * s) as u16, mid(toggle), theme::FG);
+        let folder = self.folder_rect();
+        if folder.contains(self.mouse) {
+            q.shape(folder, theme::ICON, 5.0 * s, 0.0);
+        }
+        q.icon(f, "folder", (13.0 * s) as u16, mid(folder), theme::FG);
         if self.sidebar {
             return self.build_sidebar(q, f);
         }
@@ -1563,6 +1574,15 @@ impl Win {
             self.sidebar = !self.sidebar;
             self.search = None;
             self.relayout(sh);
+            return Ok(Action::None);
+        }
+        if self.folder_rect().contains(pos) {
+            if button == MouseButton::Left && self.click.2 == 1 && let Some(dir) = self.pane().cwd() {
+                #[cfg(feature = "selftest")]
+                sh.notes.push(format!("finder | {}", dir.display()));
+                #[cfg(not(feature = "selftest"))]
+                let _ = std::process::Command::new("/usr/bin/open").args(["-a", "Finder"]).arg(dir).status();
+            }
             return Ok(Action::None);
         }
         if pos.0 < self.side() && pos.1 >= BAR * self.scale {

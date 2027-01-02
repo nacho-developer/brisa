@@ -20,6 +20,11 @@ try:
     expect("prompt=true", "arranque")
     send("resize 900 640", 0.6)
 
+    # Carpeta de trabajo en el Finder.
+    send("type cd /usr/lib\\n"); expect('cwd="/usr/lib"', "cambiar de carpeta"); expect("prompt=true", "lista")
+    send("click 125 18", 0.3); expect('finder | /usr/lib"', "el botón abre la carpeta de trabajo")
+    b.shot("carpeta"); send("type cd\\n"); expect("prompt=true", "lista")
+
     # Nombres.
     send("key cmd+t", 0.3); expect("tabs=2 active=1", "segunda pestaña"); expect("prompt=true", "lista")
     send("key cmd+t", 0.3); expect("tabs=3 active=2", "tercera pestaña"); expect("prompt=true", "lista")
@@ -45,7 +50,7 @@ try:
     time.sleep(0.45)
     send("drag 100 215 102 217", 0.3)
     expect("active=2", "un clic con temblor no mueve nada")
-    send("key cmd+b", 0.4)
+    send("key cmd+b", 0.4); b.shot("carpeta-arriba")
     time.sleep(0.45)
     send("lift 620 18 160 18"); b.shot("arrastrar-arriba"); send("drop")
     expect('active=0', "también con las pestañas arriba")

@@ -31,6 +31,8 @@ Terminal ligera para macOS, inspirada en el diseño de Warp. Rust, Metal y CoreT
 | `⌘U` | Uso de Claude Code |
 | `⌘↩` | Pantalla completa |
 
+El botón de la carpeta, junto al de la barra lateral, abre en el Finder la carpeta de trabajo del panel activo.
+
 Arrastra el borde de la barra lateral para cambiar su ancho; doble clic lo devuelve al inicial. Se recuerda en cada ventana.
 
 Arrastra una pestaña para cambiarla de sitio. Al renombrarla, `↩` guarda, `Esc` descarta y un nombre vacío devuelve el automático. El orden y los nombres se conservan al volver a abrir.
